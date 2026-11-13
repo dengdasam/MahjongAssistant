@@ -64,6 +64,11 @@ internal static class Program
             return Static(args.Skip(1).ToArray());
         }
 
+        if (args.Length > 0 && args[0] is "advice")
+        {
+            return Advice(args.Skip(1).ToArray());
+        }
+
         var assets = args.Length > 0
             ? args[0]
             : Path.Combine(AppContext.BaseDirectory, "assets");
@@ -586,5 +591,41 @@ internal static class Program
         }
 
         return bitmap;
+    }
+
+    /// <summary>
+    /// Offline replay of the discard advice for a hand spelled out in tile names, e.g.
+    /// <c>advice 2万 4万 4万 9万 1条 4条 5条 6条 7条 8筒 东 发 白</c> — the same input the
+    /// app logged, so the card it shows can be recomputed and checked by hand.
+    /// </summary>
+    private static int Advice(string[] args)
+    {
+        var unknown = args.FirstOrDefault(a => Tiles.IdOf(a) < 0);
+        if (unknown is not null)
+        {
+            Console.WriteLine($"unknown tile: {unknown}");
+            return 2;
+        }
+
+        var hand = args.Select(Tiles.IdOf).ToArray();
+        var melds = HandShape.InferOpenMelds(hand.Length);
+        if (!HandShape.IsPlayable(hand.Length, melds))
+        {
+            Console.WriteLine($"{hand.Length} tiles is not a legal hand (13/14 minus 3 per meld: {HandShape.LegalCountsHint})");
+            return 2;
+        }
+
+        var shownMelds = melds >= 0 ? melds : 0;
+        var rows = DiscardAdvisor.Analyze(hand, openMelds: shownMelds);
+        Console.WriteLine(HandShape.Describe(hand.Length));
+        foreach (var row in rows.Take(5))
+        {
+            Console.WriteLine(
+                $"弃 {row.Tile,-3} 向听 {row.Shanten} · 进张 {row.Ukeire} 张 ·" +
+                (row.OpponentRisk.Count > 0 ? $" 综合风险 {row.RiskSummary}" : string.Empty) +
+                (row.Waits.Count > 0 ? $" · 听 {string.Join("/", row.Waits)}" : string.Empty));
+        }
+
+        return 0;
     }
 }
