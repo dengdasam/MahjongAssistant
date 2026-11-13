@@ -82,15 +82,21 @@ public static class DiscardAdvisor
             rows.Add(new DiscardOption(d, Tiles.Names[d], shanten, waitList, improvingList, ukeire, riskSummary, perOpponent));
         }
 
-        // The drawn state keeps the original module's ordering exactly (golden vectors
-        // pin it row by row). The waiting state adds one tie-break: among plans that
-        // keep the same number of advancing draws, throw the tile with the fewest live
-        // neighbours first — an isolated honour can only ever pair, a simple may yet
-        // form a sequence, so the honour goes before the simple.
+        // Shanten comes first: a tenpai plan always outranks a 1-shanten plan, however
+        // many tiles the latter still accepts. The original module ordered by ukeire
+        // alone and would happily rank a 40-tile 1-shanten row above an 8-tile tenpai
+        // (golden case tenpai_two_sided pinned shanten [1,...,1,0,0]); that reads as
+        // "wrong advice" to a human, so the port promotes shanten to the first key and
+        // the vectors were re-ordered to match.
         var ranked = rows
-            .OrderBy(x => -x.Ukeire)
+            .OrderBy(x => x.Shanten)
+            .ThenBy(x => -x.Ukeire)
             .ThenBy(x => x.OpponentRisk.Sum(o => LevelScore[o.Level]));
 
+        // The waiting state adds one more tie-break: among plans that keep the same
+        // number of advancing draws, throw the tile with the fewest live neighbours
+        // first — an isolated honour can only ever pair, a simple may yet form a
+        // sequence, so the honour goes before the simple.
         return (logical == 14
                 ? ranked.ThenBy(x => x.Discard)
                 : ranked.ThenBy(x => Acceptance(x.Discard, remaining)).ThenBy(x => x.Discard))
