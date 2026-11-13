@@ -68,15 +68,58 @@ public class OptimizationTests
         Assert.Equal(new[] { 7, 8, 9 }, changed);
     }
 
+    /// <summary>
+    /// Called when a frame cannot be trusted (table covered by another window). After
+    /// the reset the next reading is taken at face value, so the hand snaps back as
+    /// soon as the table returns instead of keeping a stale one on screen.
+    /// </summary>
+    [Fact]
+    public void ResetMakesTheNextReadingAuthoritative()
+    {
+        var stabilizer = new HandStabilizer(2);
+        stabilizer.Push(new[] { 5 });
+
+        stabilizer.Reset();
+        var afterReset = stabilizer.Push(Enumerable.Range(0, 13).ToArray());
+
+        Assert.Equal(13, afterReset!.Count);
+        Assert.Equal(13, stabilizer.Shown!.Count);
+    }
+
+    /// <summary>Two legal hands (13 vs 14) still need the usual confirmation.</summary>
+    [Fact]
+    public void TwoLegalHandsStillNeedConfirmation()
+    {
+        var stabilizer = new HandStabilizer(2);
+        stabilizer.Push(Enumerable.Range(0, 13).ToArray());
+
+        var afterBlip = stabilizer.Push(Enumerable.Range(0, 14).ToArray());
+        Assert.Equal(13, afterBlip!.Count);
+
+        var confirmed = stabilizer.Push(Enumerable.Range(0, 14).ToArray());
+        Assert.Equal(14, confirmed!.Count);
+    }
+
     // ---------- pass ranking ----------
 
     [Theory]
     [InlineData(13, true)]
     [InlineData(14, true)]
+    [InlineData(10, true)]   // 1 副露 · 待摸牌
+    [InlineData(11, true)]   // 1 副露 · 已摸牌
+    [InlineData(7, true)]    // 2 副露
+    [InlineData(8, true)]
+    [InlineData(4, true)]    // 3 副露
+    [InlineData(5, true)]
+    [InlineData(1, true)]    // 4 副露
+    [InlineData(2, true)]
     [InlineData(0, false)]
+    [InlineData(3, false)]
+    [InlineData(6, false)]
+    [InlineData(9, false)]
     [InlineData(12, false)]
     [InlineData(15, false)]
-    public void PlayableHandsAreThirteenOrFourteen(int count, bool expected) =>
+    public void PlayableHandsFollowMeldRules(int count, bool expected) =>
         Assert.Equal(expected, FrameAnalyzer.IsPlayable(count));
 
     // ---------- crop rule ----------

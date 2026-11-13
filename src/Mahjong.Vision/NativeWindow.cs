@@ -76,6 +76,14 @@ public static class NativeWindow
     [DllImport("user32.dll")]
     private static extern bool ShowWindow(IntPtr hWnd, int cmd);
 
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(Point point);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+
+    private const uint GaRoot = 2;
+
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out Rect value, int size);
 
@@ -158,6 +166,50 @@ public static class NativeWindow
         return GetWindowRect(hwnd, out var rect) ? rect : default;
     }
 
+    /// <summary>
+    /// Share of sample points inside <paramref name="client"/> that are covered by
+    /// another application's window (0 = fully visible, 1 = fully covered).
+    ///
+    /// Screen-pixel capture (GDI <c>CopyFromScreen</c>) reads whatever is painted on
+    /// top, so an occluded table window does not return an empty frame — it returns
+    /// the occluding window's pixels and the detector happily reports tiles that are
+    /// not there. Callers use this to refuse such a frame instead of showing junk.
+    /// Our own windows (the floating card) are never counted as cover.
+    /// </summary>
+    public static double OccludedShare(IntPtr hwnd, Rect client, int grid = 5)
+    {
+        if (client.Width <= 0 || client.Height <= 0 || grid <= 0) return 0;
+
+        var root = GetAncestor(hwnd, GaRoot);
+        var self = Environment.ProcessId;
+        var covered = 0;
+        var total = 0;
+
+        for (var row = 0; row < grid; row++)
+        {
+            for (var col = 0; col < grid; col++)
+            {
+                var point = new Point
+                {
+                    X = client.Left + (int)((col + 0.5) * client.Width / grid),
+                    Y = client.Top + (int)((row + 0.5) * client.Height / grid),
+                };
+
+                var hit = WindowFromPoint(point);
+                total++;
+                if (hit == IntPtr.Zero) continue;
+                if (GetAncestor(hit, GaRoot) == root) continue;
+
+                GetWindowThreadProcessId(hit, out var pid);
+                if (pid == self) continue; // our own overlay card never counts
+
+                covered++;
+            }
+        }
+
+        return total == 0 ? 0 : (double)covered / total;
+    }
+
     public static void Focus(IntPtr hwnd)
     {
         ShowWindow(hwnd, SwRestore);
@@ -222,6 +274,9 @@ public static class NativeWindow
             {
                 var title = w.Title.ToLowerInvariant();
                 var process = w.ProcessName.ToLowerInvariant();
+                // Never pick this app (or another instance of it): its title contains
+                // "麻将" and it is often larger than the real table window.
+                if (process.Contains("mahjongassistant") || title.Contains("概率助手")) return false;
                 return terms.Any(t => title.Contains(t) || process.Contains(t));
             })
             .OrderByDescending(w => (long)w.ClientWidth * w.ClientHeight)

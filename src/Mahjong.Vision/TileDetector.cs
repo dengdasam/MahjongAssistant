@@ -12,15 +12,58 @@ namespace Mahjong.Vision;
 /// YOLOv8-style 42-class tile detector. Pre/post-processing mirrors the original
 /// <c>yolo_screen_detect.detect</c>: letterbox to the model input with 114 padding,
 /// BGR→RGB, /255, global NMS, coordinates mapped back to the screenshot.
+///
+/// Two deliberate departures from the original: the top-5 classes are kept so a
+/// flower/season label winning top-1 no longer discards a 中/发/白 in second place,
+/// and an optional, strictly capped honour rescue admits sub-threshold anchors
+/// (game-rendered honours are plainer than the photographed tiles in the dataset).
+/// The rescue requires the honour to be one of the anchor's two strongest classes,
+/// is limited to three boxes per frame, and only ever emits an honour tile.
 /// </summary>
 public sealed class TileDetector : IDisposable
 {
     public const int ClassCount = 42;
     private const float Pad = 114f / 255f;
 
+    /// <summary>How many ranked classes to consider when the top-1 label is a flower.</summary>
+    private const int MaxClassCandidates = 5;
+
+    /// <summary>
+    /// Cap on sub-threshold honour anchors. A real hand holds at most a handful of
+    /// honour tiles; admitting every anchor with a stray 0.13 "白" score floods NMS
+    /// and makes the row selector pick the opponent's wall instead of the hand.
+    /// </summary>
+    private const int MaxHonorRescues = 3;
+
+    /// <summary>Hard cap before NMS, which is O(n²). A bad threshold must never freeze the UI.</summary>
+    private const int MaxCandidates = 120;
+
     private readonly InferenceSession _session;
     private readonly string[] _classNames;
     private readonly string _inputName;
+
+    /// <summary>
+    /// A class below the frame's confidence threshold can still win if it scores
+    /// above this floor. Also the relaxed entry threshold for honour tiles
+    /// (中发白/风牌), which the model often scores 0.12–0.25 on game screenshots.
+    /// </summary>
+    public float RescueConfidence { get; set; } = 0.12f;
+
+    /// <summary>
+    /// Admit low-scoring anchors when an honour class is one of the two strongest
+    /// on that anchor. Off by default: the <c>full-low</c> ladder pass already uses
+    /// <c>lowConfidence</c> to recover faint honours without polluting the primary pass.
+    /// </summary>
+    public bool HonorRescue { get; set; } = false;
+
+    /// <summary>How many sub-threshold honour anchors were admitted on the last frame.</summary>
+    public int LastRescueCount { get; private set; }
+
+    /// <summary>Boxes dropped because every plausible class was a flower / unknown label.</summary>
+    public int LastDiscardedCount { get; private set; }
+
+    /// <summary>Human-readable summary of the dropped boxes, for `Mahjong.Smoke probe`.</summary>
+    public string LastDiscardedSummary { get; private set; } = "";
 
     public TileDetector(string modelPath, string classesPath)
     {
@@ -96,26 +139,66 @@ public sealed class TileDetector : IDisposable
             if (transposed) (channels, count) = (count, channels);
 
             var classCount = channels - 4;
+            float ScoreAt(int anchor, int cls) =>
+                transposed ? output[0, anchor, 4 + cls] : output[0, 4 + cls, anchor];
+
+            var honorClasses = Enumerable.Range(0, classCount)
+                .Where(c => Tiles.IsHonorLabel(_classNames[c]))
+                .ToArray();
+            // A stray honour score on a background anchor is common; require a raised
+            // floor so the primary pass is not swamped by dozens of phantom tiles.
+            var honorFloor = Math.Max(RescueConfidence, confidence * 0.8f);
+
             var candidates = new List<Candidate>();
+            var rescues = new List<Candidate>();
             for (var i = 0; i < count; i++)
             {
                 var best = 0f;
+                var second = 0f;
                 var bestClass = -1;
                 for (var c = 0; c < classCount; c++)
                 {
-                    var value = transposed ? output[0, i, 4 + c] : output[0, 4 + c, i];
-                    if (value > best) { best = value; bestClass = c; }
+                    var value = ScoreAt(i, c);
+                    if (value > best) { second = best; best = value; bestClass = c; }
+                    else if (value > second) { second = value; }
                 }
-                if (best <= confidence) continue;
 
                 var cx = transposed ? output[0, i, 0] : output[0, 0, i];
                 var cy = transposed ? output[0, i, 1] : output[0, 1, i];
                 var bw = transposed ? output[0, i, 2] : output[0, 2, i];
                 var bh = transposed ? output[0, i, 3] : output[0, 3, i];
-                candidates.Add(new Candidate(best, bestClass, cx, cy, bw, bh));
+
+                if (best > confidence)
+                {
+                    candidates.Add(new Candidate(best, bestClass, cx, cy, bw, bh, i, false));
+                    continue;
+                }
+
+                if (!HonorRescue || bestClass < 0) continue;
+
+                var honorScore = 0f;
+                foreach (var c in honorClasses)
+                {
+                    var value = ScoreAt(i, c);
+                    if (value > honorScore) honorScore = value;
+                }
+                // The honour must be one of the two strongest classes on this anchor,
+                // not merely any class that happens to clear the floor.
+                if (honorScore < honorFloor || honorScore < second) continue;
+
+                rescues.Add(new Candidate(honorScore, bestClass, cx, cy, bw, bh, i, true));
             }
 
+            if (rescues.Count > 0)
+                candidates.AddRange(rescues.OrderByDescending(r => r.Confidence).Take(MaxHonorRescues));
+            LastRescueCount = Math.Min(rescues.Count, MaxHonorRescues);
+
+            // Hard guard: NMS is O(n²), so no threshold can ever freeze the UI again.
+            if (candidates.Count > MaxCandidates)
+                candidates = candidates.OrderByDescending(c => c.Confidence).Take(MaxCandidates).ToList();
+
             var detections = new List<TileDetection>();
+            var discarded = new List<string>();
             foreach (var candidate in NonMaximumSuppression(candidates, iou))
             {
                 var x1 = (candidate.Cx - candidate.Bw / 2f - dx) / scale + offsetX;
@@ -124,13 +207,39 @@ public sealed class TileDetector : IDisposable
                 var y2 = Math.Min(image.Height, (candidate.Cy + candidate.Bh / 2f - dy) / scale + offsetY);
                 if (x2 <= x1 || y2 <= y1) continue;
 
-                var label = _classNames[candidate.Class];
-                var tileId = Tiles.FromYoloLabel(label);
-                if (tileId < 0) continue; // flowers are removed from the hand by the original too
+                // The original took argmax only: when a flower/season label won,
+                // the whole box was thrown away even if 红中/发财/白板 was a close
+                // second. Walk the ranked classes and take the first playable one.
+                var ranked = Enumerable.Range(0, classCount)
+                    .Select(c => (Label: _classNames[c], Score: ScoreAt(candidate.Anchor, c)))
+                    .OrderByDescending(x => x.Score)
+                    .Take(MaxClassCandidates)
+                    .ToArray();
 
-                detections.Add(new TileDetection(tileId, label, candidate.Confidence, x1, y1, x2 - x1, y2 - y1));
+                var alternatives = string.Join("|", ranked
+                    .Where(x => x.Score >= RescueConfidence)
+                    .Select(x => $"{x.Label}:{x.Score:0.00}"));
+
+                // A rescued anchor was admitted *because* of an honour class, so it may
+                // only ever emit an honour. Otherwise a 0.13 background anchor would
+                // silently become a random number tile.
+                var (chosenLabel, tileId, chosenScore) = candidate.HonorOnly
+                    ? Tiles.PickHonor(ranked, honorFloor, Tiles.SuitMap)
+                    : Tiles.PickPlayable(ranked, RescueConfidence, Tiles.SuitMap);
+                if (tileId < 0)
+                {
+                    discarded.Add(alternatives);
+                    continue; // every plausible class is a flower / unknown
+                }
+
+                var rawLabel = candidate.Class >= 0 ? _classNames[candidate.Class] : string.Empty;
+                detections.Add(new TileDetection(
+                    tileId, chosenLabel, chosenScore, x1, y1, x2 - x1, y2 - y1,
+                    candidate.Class, rawLabel, alternatives));
             }
 
+            LastDiscardedCount = discarded.Count;
+            LastDiscardedSummary = string.Join(" ; ", discarded.Take(8));
             return detections.OrderBy(d => d.Y).ThenBy(d => d.X).ToList();
         }
         finally
@@ -221,5 +330,10 @@ public sealed class TileDetector : IDisposable
 
     public void Dispose() => _session.Dispose();
 
-    private sealed record Candidate(float Confidence, int Class, float Cx, float Cy, float Bw, float Bh);
+    /// <summary>
+    /// Anchor index lets us re-read the class scores after NMS without allocating
+    /// per-anchor arrays; <c>HonorOnly</c> marks the capped sub-threshold rescues.
+    /// </summary>
+    private sealed record Candidate(
+        float Confidence, int Class, float Cx, float Cy, float Bw, float Bh, int Anchor, bool HonorOnly);
 }

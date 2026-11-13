@@ -7,6 +7,9 @@ namespace Mahjong.Vision;
 /// the first result is shown immediately, but a *different* hand only replaces it
 /// after appearing <see cref="RequiredHits"/> frames in a row. An empty reading
 /// clears straight away so a stale suggestion is never left on screen.
+/// Callers that know the reading cannot be trusted (the table was covered, the
+/// window was lost) call <see cref="Reset"/> so the next frame is taken at face
+/// value instead of waiting for a second sighting.
 /// </summary>
 public sealed class HandStabilizer
 {

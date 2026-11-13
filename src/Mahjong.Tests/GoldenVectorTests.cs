@@ -41,6 +41,13 @@ public sealed class GoldenVectorTests
         Assert.Equal(expected, Tiles.Names);
     }
 
+    /// <summary>
+    /// Pins the convention the bundled weights actually use. Verified against
+    /// live frames: the crop behind "2B" is two bamboo sticks (二条), "9B" is
+    /// nine bamboo sticks (九条) and "9C" is a 万-character tile (九万), so
+    /// B=条, C=万, D=筒. The other reading is covered in
+    /// <see cref="LabelMapTests"/>.
+    /// </summary>
     [Theory]
     [InlineData("1B", 18)]
     [InlineData("1C", 0)]
@@ -57,7 +64,7 @@ public sealed class GoldenVectorTests
     [InlineData("4S", -1)]
     public void YoloLabelsMapToTiles(string label, int expected)
     {
-        Assert.Equal(expected, Tiles.FromYoloLabel(label));
+        Assert.Equal(expected, Tiles.FromYoloLabel(label, YoloSuitMap.Legacy));
     }
 
     [Theory]

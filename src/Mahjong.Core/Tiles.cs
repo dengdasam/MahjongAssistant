@@ -1,6 +1,26 @@
 namespace Mahjong.Core;
 
 /// <summary>
+/// Which naming convention the 42-class YOLO model was trained with.
+///
+/// Some mirrors of the MJ-6731 dataset document B=万, C=条, D=筒, but the
+/// bundled weights clearly do not follow that. Verified on real frames from
+/// 欢乐麻将 by cropping every detection and comparing the label with the tile
+/// face: "2B" is two green bamboo sticks (二条), "9B" is nine bamboo sticks
+/// (九条) and "9C" is a 万-character tile (九万). So the letters are English
+/// acronyms after all — B=Bamboo(条), C=Character(万), D=Dot(筒) — which is
+/// what the original Python port did. Both readings stay switchable.
+/// </summary>
+public enum YoloSuitMap
+{
+    /// <summary>B=万, C=条, D=筒 — the convention some dataset mirrors document.</summary>
+    Dataset,
+
+    /// <summary>B=条, C=万, D=筒 — verified against live frames, and the default.</summary>
+    Legacy,
+}
+
+/// <summary>
 /// Tile encoding identical to the original Python module:
 /// 0-8 万, 9-17 筒, 18-26 条, 27-33 东南西北中发白, 34-41 花牌.
 /// Flowers (34-41) are removed from the hand and replaced by a draw.
@@ -13,7 +33,24 @@ public static class Tiles
 
     public static readonly int[] Orphans = { 0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33 };
 
+    /// <summary>
+    /// Label → suit convention used by <see cref="FromYoloLabel(string)"/>.
+    /// Set once at startup from appsettings.json; the overload taking an explicit
+    /// <see cref="YoloSuitMap"/> is pure and used by tests.
+    /// Default is <see cref="YoloSuitMap.Legacy"/> because that is what the
+    /// bundled weights actually encode (verified on live frames).
+    /// </summary>
+    public static YoloSuitMap SuitMap { get; set; } = YoloSuitMap.Legacy;
+
     public static readonly string[] Names = BuildNames();
+
+    private static readonly HashSet<string> HonorLabels = new(StringComparer.Ordinal)
+    {
+        "EW", "SW", "WW", "NW", "RD", "GD", "WD"
+    };
+
+    /// <summary>East/South/West/North wind and the three dragons (中发白).</summary>
+    public static bool IsHonorLabel(string label) => HonorLabels.Contains(label);
 
     private static string[] BuildNames()
     {
@@ -41,10 +78,15 @@ public static class Tiles
     };
 
     /// <summary>
-    /// Map a 42-class YOLO label to a tile id. Returns -1 for flowers / unknown labels.
-    /// B=条, C=万, D=筒; F/S are the eight flower tiles; EW..WD are the honors.
+    /// Map a 42-class YOLO label to a tile id using the configured
+    /// <see cref="SuitMap"/>. Returns -1 for flowers / unknown labels.
+    /// EW..WD are the honours (东南西北中发白); 1F-4F / 1S-4S are the eight
+    /// flower/season tiles and are removed from the hand, as in the original.
     /// </summary>
-    public static int FromYoloLabel(string label)
+    public static int FromYoloLabel(string label) => FromYoloLabel(label, SuitMap);
+
+    /// <summary>Pure overload so tests can cover both conventions without global state.</summary>
+    public static int FromYoloLabel(string label, YoloSuitMap map)
     {
         if (string.IsNullOrEmpty(label)) return -1;
         switch (label)
@@ -60,16 +102,62 @@ public static class Tiles
         if (label.Length >= 2 && char.IsDigit(label[0]))
         {
             var number = label[0] - '0';
+            if (number is < 1 or > 9) return -1;
             var suffix = label[1];
-            return suffix switch
-            {
-                'C' when number is >= 1 and <= 9 => number - 1,        // 万
-                'D' when number is >= 1 and <= 9 => 9 + number - 1,    // 筒
-                'B' when number is >= 1 and <= 9 => 18 + number - 1,   // 条
-                _ => -1                                                // 花牌 1F-4F / 1S-4S
-            };
+            return map == YoloSuitMap.Dataset
+                ? suffix switch
+                {
+                    'B' => number - 1,        // 万
+                    'C' => 18 + number - 1,  // 条
+                    'D' => 9 + number - 1,   // 筒
+                    _ => -1                  // 花牌 1F-4F / 1S-4S
+                }
+                : suffix switch
+                {
+                    'B' => 18 + number - 1,  // 条
+                    'C' => number - 1,       // 万
+                    'D' => 9 + number - 1,   // 筒
+                    _ => -1
+                };
         }
         return -1;
+    }
+
+    /// <summary>
+    /// Choose the first playable tile from a score-ranked list of YOLO labels.
+    /// Flower/season labels are skipped rather than dropping the whole box, so a
+    /// 红中/发财/白板 that came second to a flower label is still recovered.
+    /// Returns (-1) when every plausible class is a flower or unknown.
+    /// </summary>
+    public static (string Label, int TileId, float Score) PickPlayable(
+        IEnumerable<(string Label, float Score)> ranked, float floor, YoloSuitMap map)
+    {
+        foreach (var (label, score) in ranked)
+        {
+            if (score < floor) break;
+            var id = FromYoloLabel(label, map);
+            if (id >= 0) return (label, id, score);
+        }
+        return (string.Empty, -1, 0f);
+    }
+
+    /// <summary>
+    /// Same as <see cref="PickPlayable"/> but restricted to the seven honour labels.
+    /// Used for sub-threshold anchors that were admitted solely because an honour
+    /// class was strong; emitting a number tile from such an anchor would turn
+    /// background noise into phantom hand tiles.
+    /// </summary>
+    public static (string Label, int TileId, float Score) PickHonor(
+        IEnumerable<(string Label, float Score)> ranked, float floor, YoloSuitMap map)
+    {
+        foreach (var (label, score) in ranked)
+        {
+            if (score < floor) break;
+            if (!IsHonorLabel(label)) continue;
+            var id = FromYoloLabel(label, map);
+            if (id >= 0) return (label, id, score);
+        }
+        return (string.Empty, -1, 0f);
     }
 
     /// <summary>Count physical tiles 0-33; flowers are ignored, as in the original.</summary>

@@ -38,6 +38,20 @@ public partial class MainWindow : Window
     /// <summary>Latches the "skipping because nothing moved" log line.</summary>
     private bool _skipLogged;
 
+    /// <summary>Latches the refused-jump log line so it is written once per streak.</summary>
+    private string? _lastJumpLine;
+
+    /// <summary>Consecutive refused hand-size jumps; past a few the baseline itself is wrong.</summary>
+    private int _refusedJumps;
+
+    private const int JumpRefusalsBeforeRebase = 4;
+
+    /// <summary>Latches the "table is covered by another window" log line.</summary>
+    private bool _occludedLogged;
+
+    /// <summary>Last hand written to the log, so a static table does not flood it.</summary>
+    private string _lastHandDetail = string.Empty;
+
     public MainWindow()
     {
         InitializeComponent();
@@ -47,6 +61,10 @@ public partial class MainWindow : Window
         _stabilizer = new HandStabilizer(_settings.HandStableFrames);
         _change = new FrameChangeDetector(maxSkip: _settings.StaticSkipMax);
         DiagnosticsLog.Init(_settings.LogPath);
+
+        Tiles.SuitMap = _settings.LabelSuitMap == "legacy" ? YoloSuitMap.Legacy : YoloSuitMap.Dataset;
+        DiagnosticsLog.Write($"labels: suitMap={_settings.LabelSuitMap}, honorRescue={_settings.HonorRescue}, " +
+                             $"rescueConfidence={_settings.RescueConfidence:0.00}");
 
         ModelText.Text = $"模型：{_settings.ModelPath}";
 
@@ -272,6 +290,14 @@ public partial class MainWindow : Window
             return;
         }
 
+        // GDI captures screen pixels, so a covered table yields the covering window's
+        // pixels — the detector then "finds" tiles that are not on the table at all.
+        // Refusing the frame is far better than showing that garbage as a hand.
+        if (_settings.CaptureMode != "auto" && IsCovered())
+        {
+            return;
+        }
+
         _busy = true;
         try
         {
@@ -312,6 +338,49 @@ public partial class MainWindow : Window
         DiagnosticsLog.Write(
             $"card follows table: {bounds.Left},{bounds.Top} {bounds.Width}x{bounds.Height} " +
             $"dpi={NativeWindow.DpiFor(hwnd)} -> card at {_overlay?.Left:F0},{_overlay?.Top:F0}");
+    }
+
+    /// <summary>
+    /// True when another application covers most of the table window. A covered table
+    /// must read as "put the table in front", never as "recognition is broken".
+    /// </summary>
+    private bool IsCovered()
+    {
+        var client = NativeWindow.GetClientAreaOnScreen(_target);
+        var share = NativeWindow.OccludedShare(_target, client);
+
+        if (share < 0.5)
+        {
+            if (_occludedLogged)
+            {
+                _occludedLogged = false;
+                DiagnosticsLog.Write("occlusion cleared");
+
+                // Nothing read while the table was covered is trustworthy: start clean so
+                // the first frame after it comes back is shown at once, not two frames later.
+                _stabilizer.Reset();
+                _change.Reset();
+                _handRegion = null;
+                _last = null;
+            }
+            return false;
+        }
+
+        if (!_occludedLogged)
+        {
+            _occludedLogged = true;
+            DiagnosticsLog.Write($"occluded: {share:P0} of the table client area is covered");
+
+            // Clear the card once, at the transition: every frame is refused while the
+            // table is covered, so no later write can bring the old advice back.
+            DiscardText.Text = "—";
+            DetailText.Text = $"牌桌被其他窗口遮挡（{share:P0}），识别已暂停。";
+            AlternativesText.Text = string.Empty;
+            _overlay?.ShowNotice("牌桌被遮挡，请切到最前");
+        }
+
+        StatusText.Text = $"牌桌窗口被其他窗口遮挡（{share:P0}），请把它切到最前；遮挡解除后自动继续。";
+        return true;
     }
 
     private void PlaceOverlay()
@@ -374,7 +443,8 @@ public partial class MainWindow : Window
 
     private FrameResult Analyze(IntPtr hwnd, TileDetector detector)
     {
-        using var bitmap = ScreenCapture.CaptureClientArea(hwnd);
+        var captureMode = _settings.CaptureMode == "auto" ? WindowCaptureMode.Auto : WindowCaptureMode.Screen;
+        using var bitmap = ScreenCapture.CaptureClientArea(hwnd, captureMode);
 
         // Nothing moved since the last read: reuse it instead of paying for another
         // 250–800 ms inference. Deterministic input means the answer would be the
@@ -391,12 +461,51 @@ public partial class MainWindow : Window
 
         // Raw reading this frame vs. the reading that survived stabilisation.
         var raw = frame.Hand.Select(d => d.TileId).ToList();
+
+        // Refuse a frame whose tile count jumped further than the game can move in one
+        // read. When another window slides over the table the covered part of the hand
+        // simply vanishes from the read (13 -> 7 -> 1 in the log), and every one of those
+        // counts still passes the "13/14 minus 3*melds" rule, so only the jump reveals it.
+        if (_last is not null && !HandShape.IsPlausibleStep(_last.Hand.Count, raw.Count))
+        {
+            var previous = _last.Hand.Count;
+            _refusedJumps++;
+
+            // A complete 13/14-tile row is the one reading a partly covered table cannot
+            // fake, and it is exactly what a new round starts with — so it rebases at
+            // once instead of waiting out the refusal streak.
+            var freshFullHand = HandShape.IsFullHand(raw.Count) && previous < HandShape.HandTiles;
+
+            if (!freshFullHand && _refusedJumps < JumpRefusalsBeforeRebase)
+            {
+                var line = $"implausible jump: {previous} -> {raw.Count} tiles, frame refused";
+                if (line != _lastJumpLine)
+                {
+                    _lastJumpLine = line;
+                    DiagnosticsLog.Write(line);
+                }
+
+                return _last with { Skipped = true, ElapsedMs = 0, Passes = 0 };
+            }
+
+            DiagnosticsLog.Write(freshFullHand
+                ? $"rebase: full {raw.Count}-tile hand after {previous}, accepted"
+                : $"rebase: {_refusedJumps} refusals, accepting {raw.Count} tiles as the new baseline");
+            _stabilizer.Reset();
+        }
+
+        _refusedJumps = 0;
+        _lastJumpLine = null;
         var hand = _stabilizer.Push(raw) ?? Array.Empty<int>();
 
+
         IReadOnlyList<DiscardOption>? analysis = null;
-        if (hand.Count is 13 or 14)
+        var melds = _settings.OpenMelds == HandShape.AutoInfer
+            ? HandShape.InferOpenMelds(hand.Count)
+            : _settings.OpenMelds;
+        if (HandShape.IsPlayable(hand.Count, melds))
         {
-            analysis = DiscardAdvisor.Analyze(hand);
+            analysis = DiscardAdvisor.Analyze(hand, openMelds: melds);
         }
 
         _handRegion = HandRegionOf(frame.Hand, bitmap.Width, bitmap.Height) ?? _handRegion;
@@ -466,6 +575,18 @@ public partial class MainWindow : Window
             ? "未识别到手牌"
             : FormatHand(frame.Hand);
 
+        if (_settings.LogHandDetails)
+        {
+            var detail = string.Join(" ", frame.Hand
+                .Where(t => t >= 0 && t < Tiles.KindCount)
+                .Select(t => Tiles.Names[t]));
+            if (detail != _lastHandDetail)
+            {
+                _lastHandDetail = detail;
+                DiagnosticsLog.Write($"hand: {(detail.Length == 0 ? "(empty)" : detail)}");
+            }
+        }
+
         var status = BuildStatus(frame);
         StatusText.Text = status;
         if (status != _lastStatus)
@@ -477,8 +598,29 @@ public partial class MainWindow : Window
         if (frame.Analysis is { Count: > 0 })
         {
             var top = frame.Analysis[0];
+            var shownMelds = _settings.OpenMelds >= 0
+                ? _settings.OpenMelds
+                : HandShape.InferOpenMelds(frame.Hand.Count);
+
+            // A hand this small can only be "legal" because melds are implied, so a wild
+            // shanten is the signature of a misread (tiles missed, table half covered),
+            // not of a hopeless hand. Showing "向听 8" would be worse than showing nothing.
+            var ceiling = HandShape.MaxShanten(frame.Hand.Count, shownMelds);
+            if (top.Shanten > ceiling)
+            {
+                DiscardText.Text = "—";
+                DetailText.Text =
+                    $"识别不可靠：{frame.Hand.Count} 张牌算出向听 {top.Shanten}，超出上限 {ceiling}。请确认牌桌完整可见。";
+                AlternativesText.Text = string.Empty;
+                _overlay?.ShowNotice("识别不可靠，等待稳定画面");
+                return;
+            }
+
+            var shapeNote = shownMelds > 0
+                ? $" · {shownMelds} 副露（{(_settings.OpenMelds >= 0 ? "设定" : "推断")}）"
+                : string.Empty;
             DiscardText.Text = top.Tile;
-            DetailText.Text = $"向听 {top.Shanten} · 进张 {top.Ukeire} 张 · 综合风险 {top.RiskSummary}";
+            DetailText.Text = $"向听 {top.Shanten} · 进张 {top.Ukeire} 张 · 综合风险 {top.RiskSummary}{shapeNote}";
             AlternativesText.Text = "备选：" + string.Join("、",
                 frame.Analysis.Skip(1).Take(3).Select(x => $"{x.Tile}（进张 {x.Ukeire}）"));
             _overlay?.UpdateCard(top);
@@ -488,7 +630,7 @@ public partial class MainWindow : Window
             DiscardText.Text = "—";
             DetailText.Text = frame.Hand.Count == 0
                 ? "未识别到手牌，请确认牌桌在前台且完整可见。"
-                : $"识别到 {frame.Hand.Count} 张，需要 13 或 14 张才能分析。";
+                : $"识别到 {frame.Hand.Count} 张，不是合法手牌数（13/14 减去 3×副露数：{HandShape.LegalCountsHint}）。";
             AlternativesText.Text = string.Empty;
             _overlay?.UpdateCard(null);
         }
@@ -560,6 +702,6 @@ public partial class MainWindow : Window
         int Passes,
         bool Skipped = false)
     {
-        public bool Playable => Hand.Count is 13 or 14;
+        public bool Playable => HandShape.IsPlayable(Hand.Count);
     }
 }

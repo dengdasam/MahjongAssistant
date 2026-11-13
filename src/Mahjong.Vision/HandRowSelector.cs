@@ -25,7 +25,8 @@ public static class HandRowSelector
     public static HandRowSelection Select(
         IReadOnlyList<TileDetection> detections,
         int imageWidth,
-        int imageHeight)
+        int imageHeight,
+        string preferredEdge = "auto")
     {
         var edges = new Dictionary<string, List<TileDetection>>
         {
@@ -39,6 +40,19 @@ public static class HandRowSelector
             pair => pair.Key,
             pair => Cluster(pair.Key, pair.Value, imageWidth, imageHeight));
 
+        var counts = new EdgeCounts(
+            edges[Bottom].Count,
+            edges[Top].Count,
+            edges[Left].Count,
+            edges[Right].Count);
+
+        // A pinned edge never falls back: when the player's own row is hidden, another
+        // player's row is not a substitute — an empty hand is the honest answer.
+        if (Pinned(preferredEdge) is { } pinned)
+        {
+            return new HandRowSelection(rows[pinned], pinned, counts);
+        }
+
         var best = rows
             .OrderByDescending(pair => pair.Value.Count)
             .ThenByDescending(pair => pair.Value.Sum(d => d.Confidence))
@@ -46,15 +60,17 @@ public static class HandRowSelector
             .First();
 
         // Cluster already returns the row in the original order (x for top/bottom, y for sides).
-        var row = best.Value;
-        var counts = new EdgeCounts(
-            edges[Bottom].Count,
-            edges[Top].Count,
-            edges[Left].Count,
-            edges[Right].Count);
-
-        return new HandRowSelection(row, best.Key, counts);
+        return new HandRowSelection(best.Value, best.Key, counts);
     }
+
+    private static string? Pinned(string edge) => edge?.ToLowerInvariant() switch
+    {
+        "bottom" or "下" => Bottom,
+        "top" or "上" => Top,
+        "left" or "左" => Left,
+        "right" or "右" => Right,
+        _ => null,
+    };
 
     private static List<TileDetection> Cluster(
         string edge,

@@ -15,8 +15,18 @@ public sealed record DetectorOptions
     /// <summary>Re-run the hand band as a crop so tiles span more pixels.</summary>
     public bool AdaptiveRefine { get; init; } = true;
 
-    /// <summary>Retry with <see cref="LowConfidence"/> when the hand is not 13/14 tiles.</summary>
+    /// <summary>Retry with <see cref="LowConfidence"/> when the hand is not a legal size (incl. melds).</summary>
     public bool DeepRetry { get; init; } = true;
+
+    /// <summary>Floor for accepting a lower-ranked class when the top-1 label is a flower.</summary>
+    public float RescueConfidence { get; init; } = 0.12f;
+
+    /// <summary>
+    /// Admit at most three sub-threshold honour anchors whose honour class is in the
+    /// top two. Off by default — see <c>TileDetector</c> for why the loose version
+    /// flooded the frame with phantom tiles.
+    /// </summary>
+    public bool HonorRescue { get; init; } = false;
 
     /// <summary>
     /// Tile width, in model-input pixels, that this network detects best.
@@ -27,6 +37,15 @@ public sealed record DetectorOptions
 
     /// <summary>Minimum scale improvement before a cropped pass is worth the extra inference.</summary>
     public float MinScaleGain { get; init; } = 1.12f;
+
+    /// <summary>
+    /// Which edge the player's own hand sits on: <c>"bottom"</c> (default), <c>"top"</c>,
+    /// <c>"left"</c>, <c>"right"</c>, or <c>"auto"</c> for "whichever edge has the most
+    /// tiles". Your own hand is always at the bottom in these clients, and the auto rule
+    /// hands you an opponent's row the moment your own is hidden: a table covered from the
+    /// bottom used to report 2 tiles from the left edge as the hand.
+    /// </summary>
+    public string HandEdge { get; init; } = "bottom";
 
     public static DetectorOptions Default { get; } = new();
 }
@@ -78,24 +97,26 @@ public sealed record FrameAnalysis(
 /// to 0.83× (33 px) with the *same* weights.
 ///
 /// The ladder is deliberately conservative: when the first pass already returns a
-/// playable 13/14-tile hand, nothing else runs, so behaviour and latency stay
-/// identical to the single-pass version.
+/// playable hand — 13/14 tiles, or that count minus three per exposed meld — nothing
+/// else runs, so late-game hands are analysed without extra inference.
 /// </summary>
 public static class FrameAnalyzer
 {
     public static FrameAnalysis Analyze(Bitmap frame, TileDetector detector, DetectorOptions? options = null)
     {
         var opt = options ?? DetectorOptions.Default;
+        detector.RescueConfidence = opt.RescueConfidence;
+        detector.HonorRescue = opt.HonorRescue;
         var attempts = new List<FrameAttempt>();
         var total = System.Diagnostics.Stopwatch.StartNew();
 
-        var primary = Run("full", null, opt.Confidence, frame, detector, opt.Iou);
+        var primary = Run("full", null, opt.Confidence, frame, detector, opt.Iou, opt.HandEdge);
         attempts.Add(primary);
         var best = primary;
 
         if (!IsPlayable(best.HandCount) && opt.DeepRetry)
         {
-            var low = Run("full-low", null, opt.LowConfidence, frame, detector, opt.Iou);
+            var low = Run("full-low", null, opt.LowConfidence, frame, detector, opt.Iou, opt.HandEdge);
             attempts.Add(low);
             best = Better(best, low);
         }
@@ -106,13 +127,13 @@ public static class FrameAnalyzer
                 opt.TargetTilePixels, opt.MinScaleGain);
             if (roi is { } region)
             {
-                var refined = Run("roi", region, opt.Confidence, frame, detector, opt.Iou);
+                var refined = Run("roi", region, opt.Confidence, frame, detector, opt.Iou, opt.HandEdge);
                 attempts.Add(refined);
                 best = Better(best, refined);
 
-                if (!IsPlayable(best.HandCount) && opt.DeepRetry && best.HandCount < 13)
+                if (!IsPlayable(best.HandCount) && opt.DeepRetry && best.HandCount < HandShape.HandTiles)
                 {
-                    var refinedLow = Run("roi-low", region, opt.LowConfidence, frame, detector, opt.Iou);
+                    var refinedLow = Run("roi-low", region, opt.LowConfidence, frame, detector, opt.Iou, opt.HandEdge);
                     attempts.Add(refinedLow);
                     best = Better(best, refinedLow);
                 }
@@ -131,11 +152,12 @@ public static class FrameAnalyzer
         float confidence,
         Bitmap frame,
         TileDetector detector,
-        float iou)
+        float iou,
+        string handEdge)
     {
         var watch = System.Diagnostics.Stopwatch.StartNew();
         var all = detector.Detect(frame, confidence, iou, roi);
-        var selection = HandRowSelector.Select(all, frame.Width, frame.Height);
+        var selection = HandRowSelector.Select(all, frame.Width, frame.Height, handEdge);
         watch.Stop();
 
         return new FrameAttempt(
@@ -150,11 +172,17 @@ public static class FrameAnalyzer
             all);
     }
 
-    public static bool IsPlayable(int handCount) => handCount is 13 or 14;
+    /// <summary>
+    /// A hand is playable when its concealed tile count is 13/14 minus three tiles
+    /// per exposed meld (see <see cref="HandShape"/>). Late-game hands with 10/11,
+    /// 7/8, 4/5 or 1/2 tiles are analysable too, so the ladder must not keep
+    /// retrying them in an attempt to invent the missing tiles.
+    /// </summary>
+    public static bool IsPlayable(int handCount) => HandShape.IsPlayable(handCount);
 
     /// <summary>
     /// Rank passes so the ladder can only improve on the single-pass result.
-    /// A playable 13/14-tile hand always outranks an unplayable one; among playable
+    /// A playable hand always outranks an unplayable one; among playable
     /// passes the score is <c>count + 4 × mean confidence</c>, which stops a low
     /// threshold from winning by inventing tiles at 0.12 confidence (one extra tile
     /// only outweighs a confidence drop of 0.25).

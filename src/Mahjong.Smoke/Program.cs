@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
+using System.Globalization;
+using System.Runtime.InteropServices;
 using Mahjong.Core;
 using Mahjong.Vision;
 
@@ -15,6 +17,17 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
+        // Windows consoles default to the OEM code page; the probe output contains
+        // Chinese tile names, so switch to UTF-8 before printing anything.
+        try { Console.OutputEncoding = System.Text.Encoding.UTF8; }
+        catch (System.IO.IOException) { /* redirected stream: encoding is not settable */ }
+
+        // Without this the console process is DPI-unaware: window/client rects come
+        // back in virtualised (scaled) units while CopyFromScreen still reads physical
+        // pixels, so every capture came out cropped and offset — which made earlier
+        // diagnoses read a partial frame. The WPF app already sets this.
+        NativeWindow.EnablePerMonitorDpi();
+
         if (args.Length > 0 && args[0] is "windows" or "win")
         {
             ListWindows(args.Skip(1).ToArray());
@@ -26,9 +39,19 @@ internal static class Program
             return Capture(args.Skip(1).ToArray());
         }
 
+        if (args.Length > 0 && args[0] is "diag" or "occlusion")
+        {
+            return Diagnose(args.Skip(1).ToArray());
+        }
+
         if (args.Length > 0 && args[0] is "bench" or "frame")
         {
             return Bench(args.Skip(1).ToArray());
+        }
+
+        if (args.Length > 0 && args[0] is "probe" or "labels")
+        {
+            return Probe(args.Skip(1).ToArray());
         }
 
         if (args.Length > 0 && args[0] is "scan")
@@ -122,6 +145,14 @@ internal static class Program
 
         Console.WriteLine($"window : {found.Title} ({found.ClientWidth}x{found.ClientHeight}) hwnd=0x{found.Handle.ToInt64():X}");
 
+        var client = NativeWindow.GetClientAreaOnScreen(found.Handle);
+        var covered = NativeWindow.OccludedShare(found.Handle, client);
+        Console.WriteLine($"client : {client.Width}x{client.Height} at {client.Left},{client.Top} · covered {covered:P0}");
+        if (covered >= 0.5)
+        {
+            Console.WriteLine("WARNING: another window covers the table — the pixels below are NOT the game.");
+        }
+
         using var bitmap = ScreenCapture.CaptureClientArea(found.Handle);
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
         var rawPath = Path.Combine(outDir, $"frame_{stamp}.png");
@@ -133,6 +164,72 @@ internal static class Program
 
         return 0;
     }
+
+    /// <summary>
+    /// Diagnose occlusion: save the whole screen, the screen-space client capture and
+    /// a PrintWindow capture of the table, then run the detector on the latter.
+    /// Usage: Mahjong.Smoke diag [outDir]
+    /// </summary>
+    private static int Diagnose(string[] args)
+    {
+        var outDir = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "mj-diag");
+        Directory.CreateDirectory(outDir);
+
+        var extra = args.Skip(1).ToArray();
+        var keywords = extra.Length > 0 ? extra : DefaultKeywords;
+        var found = NativeWindow.FindGameWindow(keywords);
+        if (found is null)
+        {
+            Console.WriteLine("no matching window — open the table first (run `windows` to see candidates)");
+            return 4;
+        }
+
+        var client = NativeWindow.GetClientAreaOnScreen(found.Handle);
+        var covered = NativeWindow.OccludedShare(found.Handle, client);
+        Console.WriteLine($"window : {found.Title} / {found.ProcessName} hwnd=0x{found.Handle.ToInt64():X}");
+        Console.WriteLine($"client : {client.Width}x{client.Height} at {client.Left},{client.Top} · covered {covered:P0}");
+
+        var screenWidth = GetSystemMetrics(0);
+        var screenHeight = GetSystemMetrics(1);
+        using (var full = new Bitmap(screenWidth, screenHeight, PixelFormat.Format24bppRgb))
+        {
+            using var graphics = Graphics.FromImage(full);
+            graphics.CopyFromScreen(0, 0, 0, 0, new Size(screenWidth, screenHeight), CopyPixelOperation.SourceCopy);
+            var path = Path.Combine(outDir, "full.png");
+            full.Save(path, ImageFormat.Png);
+            Console.WriteLine($"full   : {path} ({screenWidth}x{screenHeight})");
+        }
+
+        using (var screen = ScreenCapture.CaptureClientArea(found.Handle))
+        {
+            var path = Path.Combine(outDir, "screen.png");
+            screen.Save(path, ImageFormat.Png);
+            Console.WriteLine($"screen : {path} ({screen.Width}x{screen.Height})");
+        }
+
+        var printed = ScreenCapture.CaptureClientAreaViaPrintWindow(found.Handle);
+        if (printed is null)
+        {
+            Console.WriteLine("print  : FAILED (PrintWindow returned false or bad geometry)");
+        }
+        else
+        {
+            using (printed)
+            {
+                var path = Path.Combine(outDir, "print.png");
+                printed.Save(path, ImageFormat.Png);
+                Console.WriteLine($"print  : {path} ({printed.Width}x{printed.Height}) blank={ScreenCapture.IsBlank(printed)}");
+                using var detector = new TileDetector(AssetsPath("weights.onnx"), AssetsPath("class_names.txt"));
+                Console.WriteLine("--- detector on the PrintWindow frame ---");
+                PrintAnalysis(printed, detector);
+            }
+        }
+
+        return 0;
+    }
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     /// <summary>Runs the full pass ladder on a saved PNG. Usage: Mahjong.Smoke bench frame.png</summary>
     private static int Bench(string[] args)
@@ -146,6 +243,78 @@ internal static class Program
         using var bitmap = new Bitmap(args[0]);
         using var detector = new TileDetector(AssetsPath("weights.onnx"), AssetsPath("class_names.txt"));
         PrintAnalysis(bitmap, detector);
+        return 0;
+    }
+
+    /// <summary>
+    /// Diagnose suit / honour confusion: dump every box's ranked classes, the label
+    /// actually chosen, and a cropped PNG of each tile for eyeballing against the
+    /// table. Usage: Mahjong.Smoke probe &lt;frame.png&gt; [outDir] [confidence] [dataset|legacy]
+    /// </summary>
+    private static int Probe(string[] args)
+    {
+        if (args.Length == 0 || !File.Exists(args[0]))
+        {
+            Console.WriteLine("usage: Mahjong.Smoke probe <frame.png> [outDir] [confidence] [dataset|legacy]");
+            return 4;
+        }
+
+        var source = Path.GetFullPath(args[0]);
+        var outDir = args.Length > 1
+            ? Path.GetFullPath(args[1])
+            : Path.Combine(Path.GetDirectoryName(source)!, "probe");
+        Directory.CreateDirectory(outDir);
+
+        var conf = args.Length > 2 &&
+                   float.TryParse(args[2], NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : 0.12f;
+
+        var map = args.Length > 3 && args[3].Equals("legacy", StringComparison.OrdinalIgnoreCase)
+            ? YoloSuitMap.Legacy
+            : YoloSuitMap.Dataset;
+        Tiles.SuitMap = map;
+
+        using var frame = new Bitmap(source);
+        using var detector = new TileDetector(AssetsPath("weights.onnx"), AssetsPath("class_names.txt"));
+        detector.RescueConfidence = Math.Min(0.12f, conf);
+
+        Console.WriteLine($"frame  : {frame.Width}x{frame.Height}, confidence {conf:0.00}, rescue {detector.RescueConfidence:0.00}");
+        Console.WriteLine($"suits  : {map} → " + (map == YoloSuitMap.Dataset
+            ? "B=万 C=条 D=筒"
+            : "B=条 C=万 D=筒") + " · F/S=花牌 · EW/SW/WW/NW=东南西北 · RD/GD/WD=中发白");
+
+        var hits = detector.Detect(frame, conf, 0.45f);
+        Console.WriteLine($"boxes  : {hits.Count}, dropped (flower-only): {detector.LastDiscardedCount}");
+        Console.WriteLine($"hand   : " + string.Join(" ", hits.Select(d => Tiles.Names[d.TileId])));
+        Console.WriteLine("---");
+
+        var index = 0;
+        foreach (var d in hits)
+        {
+            index++;
+            var name = Tiles.Names[d.TileId];
+            Console.WriteLine(
+                $"  #{index,2} {d.Label,-3} → {name,-3} raw={d.RawLabel,-3} conf {d.Confidence:0.00} " +
+                $"top[{d.Alternatives}] box {d.X:0},{d.Y:0} {d.Width:0}x{d.Height:0}");
+
+            var rect = Rectangle.FromLTRB(
+                (int)Math.Floor(d.X), (int)Math.Floor(d.Y),
+                (int)Math.Ceiling(d.X + d.Width), (int)Math.Ceiling(d.Y + d.Height));
+            rect.Intersect(new Rectangle(0, 0, frame.Width, frame.Height));
+            if (rect.Width < 2 || rect.Height < 2) continue;
+
+            using var crop = frame.Clone(rect, frame.PixelFormat);
+            var safeName = string.Concat(name.Select(ch =>
+                Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
+            crop.Save(Path.Combine(outDir, $"{index:00}_{d.Label}_{safeName}.png"), ImageFormat.Png);
+        }
+
+        Console.WriteLine("---");
+        Console.WriteLine($"dropped: {detector.LastDiscardedSummary}");
+        Console.WriteLine($"crops  : {outDir}");
+        Console.WriteLine("Compare a crop's real tile face with the label above it. " +
+                          "If 万/条 are systematically swapped, set labelSuitMap to the other value.");
         return 0;
     }
 
@@ -313,6 +482,9 @@ internal static class Program
         Console.WriteLine(analysis.Hand.Count > 0
             ? "hand   : " + string.Join(" ", analysis.Hand.Select(d => Tiles.Names[d.TileId]))
             : "hand   : (none)");
+        Console.WriteLine("labels : " + (analysis.All.Count > 0
+            ? string.Join(" ", analysis.All.Take(60).Select(d => $"{d.Label}→{Tiles.Names[d.TileId]}"))
+            : "(none)"));
 
         var annotated = Path.Combine(
             Path.GetDirectoryName(Path.GetFullPath("frame.png"))!,
@@ -365,7 +537,7 @@ internal static class Program
     }
 
     private static readonly string[] DefaultKeywords =
-        { "微乐", "麻将", "微信", "wechat", "mahjong", "mumu", "模拟器", "夜神", "雷电" };
+        { "微乐", "麻将", "wechat", "mahjong", "mumu", "模拟器", "夜神", "雷电" };
 
     /// <summary>Lists visible windows and reports which one auto mode would pick.</summary>
     private static void ListWindows(string[] keywords)

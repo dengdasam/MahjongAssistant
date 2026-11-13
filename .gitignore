@@ -21,3 +21,9 @@ reverse/icon_preview_*.png
 reverse/portrait_synth.png
 reverse/icons/*.png
 reverse/mdi-meta.json
+
+# 本机调试用的截图与临时脚本
+frame_*.png
+overlay_*.png
+ui_shot.png
+*.ps1

@@ -45,6 +45,18 @@ public partial class OverlayWindow : Window
         StageText.Text = option.Waits.Count > 0 ? "听牌" : string.Empty;
     }
 
+    /// <summary>
+    /// Show a state message instead of a discard. Stale advice left on screen while
+    /// the table is covered reads as a live recommendation, which is worse than none.
+    /// </summary>
+    public void ShowNotice(string message)
+    {
+        TileText.Text = "—";
+        DetailText.Text = message;
+        AltText.Text = string.Empty;
+        StageText.Text = string.Empty;
+    }
+
     private void OnDrag(object sender, MouseButtonEventArgs e)
     {
         if (e.LeftButton == MouseButtonState.Pressed) DragMove();

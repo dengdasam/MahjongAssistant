@@ -63,6 +63,64 @@ public class HandRowTests
         Assert.Equal(counts.GetProperty("右").GetInt32(), selection.Counts.Right);
     }
 
+    /// <summary>
+    /// The live failure this guards: the table covered from the bottom, so the player's
+    /// own row vanished and the auto rule handed back two tiles from the left edge —
+    /// an opponent's row — as if it were the hand.
+    /// </summary>
+    [Fact]
+    public void PinnedBottomKeepsAnEmptyHandRatherThanBorrowAnotherEdge()
+    {
+        const int width = 1000, height = 700;
+        var detections = new List<TileDetection>
+        {
+            Tile(6, 300), Tile(6, 360), Tile(6, 420),   // left edge: three tiles
+        };
+
+        var auto = HandRowSelector.Select(detections, width, height);
+        Assert.Equal("左", auto.Edge);
+        Assert.Equal(3, auto.Row.Count);
+
+        var pinned = HandRowSelector.Select(detections, width, height, "bottom");
+        Assert.Equal("下", pinned.Edge);
+        Assert.Empty(pinned.Row);
+        Assert.Equal(3, pinned.Counts.Left);   // still reported, for diagnostics
+    }
+
+    [Fact]
+    public void PinnedBottomBeatsALongerRowOnAnotherEdge()
+    {
+        const int width = 1000, height = 700;
+        var detections = new List<TileDetection>
+        {
+            Tile(6, 200), Tile(6, 260), Tile(6, 320),                  // left, three tiles
+            Tile(300, 640), Tile(360, 640),                            // bottom, two tiles
+        };
+
+        var pinned = HandRowSelector.Select(detections, width, height, "bottom");
+        Assert.Equal("下", pinned.Edge);
+        Assert.Equal(2, pinned.Row.Count);
+        Assert.All(pinned.Row, d => Assert.True(d.Y >= height * 0.8f));
+    }
+
+    [Theory]
+    [InlineData("auto", "左")]
+    [InlineData("bottom", "下")]
+    [InlineData("top", "上")]
+    [InlineData("left", "左")]
+    [InlineData("right", "右")]
+    [InlineData("下", "下")]
+    public void EdgeNamesAreAcceptedInBothLanguages(string setting, string expectedEdge)
+    {
+        const int width = 1000, height = 700;
+        var detections = new List<TileDetection> { Tile(6, 200), Tile(6, 260) };
+
+        Assert.Equal(expectedEdge, HandRowSelector.Select(detections, width, height, setting).Edge);
+    }
+
+    private static TileDetection Tile(float x, float y) =>
+        new(0, string.Empty, 0.9f, x, y, 40f, 56f);
+
     private static string Describe(JsonElement boxes) =>
         string.Join("|", boxes.EnumerateArray().Select(b =>
             string.Join(",", b.EnumerateArray().Select(v => v.GetDouble().ToString("F3", CultureInfo.InvariantCulture)))));

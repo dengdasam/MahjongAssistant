@@ -28,5 +28,20 @@ public sealed record DiscardOption(
     [property: JsonPropertyName("risk_summary")] string RiskSummary,
     [property: JsonPropertyName("opponent_risk")] IReadOnlyList<OpponentRisk> OpponentRisk);
 
-/// <summary>One YOLO detection mapped into the tile domain.</summary>
-public sealed record TileDetection(int TileId, string Label, float Confidence, float X, float Y, float Width, float Height);
+/// <summary>
+/// One YOLO detection mapped into the tile domain. The trailing fields are
+/// diagnostics: <c>RawClass</c>/<c>RawLabel</c> describe the model's top-1
+/// class, while <c>Alternatives</c> lists the ranked class scores that were
+/// considered (useful when a flower label was skipped in favour of a honour).
+/// </summary>
+public sealed record TileDetection(
+    int TileId,
+    string Label,
+    float Confidence,
+    float X,
+    float Y,
+    float Width,
+    float Height,
+    int RawClass = -1,
+    string RawLabel = "",
+    string Alternatives = "");
