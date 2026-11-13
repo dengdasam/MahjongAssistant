@@ -26,7 +26,12 @@ public partial class OverlayWindow : Window
         Top = top;
     }
 
-    public void UpdateCard(DiscardOption? option)
+    /// <param name="planOnly">
+    /// True when the hand is in the waiting state (13 tiles, nothing drawn yet): the tile
+    /// shown is a plan for the next discard, not an instruction — say so, or the card
+    /// reads as live advice when the player is still waiting to draw.
+    /// </param>
+    public void UpdateCard(DiscardOption? option, bool planOnly = false)
     {
         if (option is null)
         {
@@ -38,11 +43,13 @@ public partial class OverlayWindow : Window
         }
 
         TileText.Text = option.Tile;
-        DetailText.Text = $"向听 {option.Shanten} · 进张 {option.Ukeire} 张";
+        DetailText.Text = planOnly
+            ? $"预备弃牌 · 摸牌后可保留进张 {option.Ukeire} 张"
+            : $"向听 {option.Shanten} · 进张 {option.Ukeire} 张";
         AltText.Text = option.OpponentRisk.Count > 0
             ? $"点炮风险 {option.RiskSummary}（启发式档位）"
             : string.Empty;
-        StageText.Text = option.Waits.Count > 0 ? "听牌" : string.Empty;
+        StageText.Text = option.Waits.Count > 0 ? "听牌" : planOnly ? "待摸牌" : string.Empty;
     }
 
     /// <summary>

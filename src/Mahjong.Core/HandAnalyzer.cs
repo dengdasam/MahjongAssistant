@@ -210,6 +210,43 @@ public static class HandAnalyzer
         return result;
     }
 
+    /// <summary>
+    /// Draws that still advance the hand once <paramref name="remainder"/> (the hand minus
+    /// a planned discard) is what you keep — the 13-tile waiting state. The original module
+    /// never produced discard advice for a waiting hand (see the golden vectors: no
+    /// discard_analysis rows on any random13 case); scoring it with hand-wide metrics made
+    /// every candidate identical, and the "recommendation" degenerated to the lowest tile
+    /// id. Measuring on the remainder instead makes the candidates differ: throwing a tile
+    /// that carries a block costs the draws that block would have accepted.
+    /// </summary>
+    /// <param name="hand">The 13-logical hand as it stands, baseline for the comparison.</param>
+    /// <param name="remainder"><paramref name="hand"/> minus the candidate discard.</param>
+    public static Dictionary<int, int> PlannedTiles(
+        IReadOnlyList<int> hand,
+        IReadOnlyList<int> remainder,
+        IReadOnlyList<int>? visible = null,
+        int openMelds = 0)
+    {
+        var baseline = Shanten(hand, openMelds);
+        // At tenpai the goal is to stay tenpai (a 13-logical hand cannot go below 0), so
+        // the floor rises to 1 and "&lt; floor" keeps counting tenpai-preserving draws.
+        var floor = Math.Max(baseline, 1);
+        var own = Tiles.Count(remainder);
+        var seen = Tiles.Count(visible ?? Array.Empty<int>());
+        var result = new Dictionary<int, int>();
+
+        for (var t = 0; t < Tiles.KindCount; t++)
+        {
+            var left = 4 - own[t] - seen[t];
+            if (left <= 0) continue;
+            var next = new List<int>(remainder.Count + 1);
+            next.AddRange(remainder);
+            next.Add(t);
+            if (Shanten(next, openMelds) < floor) result[t] = left;
+        }
+        return result;
+    }
+
     internal static UInt128 PackCounts(int[] counts)
     {
         UInt128 value = 0;

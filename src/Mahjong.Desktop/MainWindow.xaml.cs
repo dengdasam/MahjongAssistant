@@ -619,11 +619,17 @@ public partial class MainWindow : Window
             var shapeNote = shownMelds > 0
                 ? $" · {shownMelds} 副露（{(_settings.OpenMelds >= 0 ? "设定" : "推断")}）"
                 : string.Empty;
+            var planOnly = !HandShape.IsDrawn(frame.Hand.Count);
+            var planNote = planOnly ? " · 预备（待摸牌）" : string.Empty;
             DiscardText.Text = top.Tile;
-            DetailText.Text = $"向听 {top.Shanten} · 进张 {top.Ukeire} 张 · 综合风险 {top.RiskSummary}{shapeNote}";
+            DetailText.Text =
+                (planOnly
+                    ? $"向听 {top.Shanten}{shapeNote} · 该计划可保留进张 {top.Ukeire} 张 · 综合风险 {top.RiskSummary}"
+                    : $"向听 {top.Shanten} · 进张 {top.Ukeire} 张 · 综合风险 {top.RiskSummary}{shapeNote}")
+                + planNote;
             AlternativesText.Text = "备选：" + string.Join("、",
                 frame.Analysis.Skip(1).Take(3).Select(x => $"{x.Tile}（进张 {x.Ukeire}）"));
-            _overlay?.UpdateCard(top);
+            _overlay?.UpdateCard(top, planOnly);
         }
         else
         {

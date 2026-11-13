@@ -618,12 +618,19 @@ internal static class Program
         var shownMelds = melds >= 0 ? melds : 0;
         var rows = DiscardAdvisor.Analyze(hand, openMelds: shownMelds);
         Console.WriteLine(HandShape.Describe(hand.Length));
+        if (!HandShape.IsDrawn(hand.Length))
+        {
+            Console.WriteLine("待摸牌 · 预备建议：进张 = 该计划下仍能推进的摸牌数");
+        }
+
         foreach (var row in rows.Take(5))
         {
             Console.WriteLine(
                 $"弃 {row.Tile,-3} 向听 {row.Shanten} · 进张 {row.Ukeire} 张 ·" +
                 (row.OpponentRisk.Count > 0 ? $" 综合风险 {row.RiskSummary}" : string.Empty) +
-                (row.Waits.Count > 0 ? $" · 听 {string.Join("/", row.Waits)}" : string.Empty));
+                (row.Waits.Count > 0
+                    ? $" · 听 {string.Join("/", row.Waits.Select(w => $"{w.Tile}×{w.Remaining}"))}"
+                    : string.Empty));
         }
 
         return 0;

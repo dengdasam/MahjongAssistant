@@ -39,13 +39,25 @@ public static class DiscardAdvisor
         }
 
         var rows = new List<DiscardOption>();
+        var baseShanten = HandAnalyzer.Shanten(hand, openMelds);
         foreach (var d in hand.Distinct().OrderBy(x => x))
         {
             var rest = new List<int>(hand);
             rest.Remove(d);
+            var drawn = logical == 14;
 
-            var waits = logical == 14 ? HandAnalyzer.Waits(rest, openMelds) : new Dictionary<int, int>();
-            var improving = HandAnalyzer.ImprovingTiles(logical == 14 ? rest : hand, visible, openMelds);
+            // Waiting state (13 logical): the discard is a plan, not an action, so every
+            // row reports the hand's own shanten; the per-candidate signal is how many
+            // draws still advance the hand once the candidate has gone (PlannedTiles on
+            // the remainder). Drawn state (14): metrics on the remainder, as before.
+            var waits = drawn
+                ? HandAnalyzer.Waits(rest, openMelds)
+                : baseShanten == 0
+                    ? HandAnalyzer.Waits(hand, openMelds)
+                    : new Dictionary<int, int>();
+            var improving = drawn
+                ? HandAnalyzer.ImprovingTiles(rest, visible, openMelds)
+                : HandAnalyzer.PlannedTiles(hand, rest, visible, openMelds);
             var ukeire = improving.Values.Sum();
 
             var perOpponent = new List<OpponentRisk>();
@@ -62,7 +74,7 @@ public static class DiscardAdvisor
             }
 
             var aggregate = perOpponent.Sum(o => LevelScore[o.Level]);
-            var shanten = HandAnalyzer.Shanten(logical == 14 ? rest : hand, openMelds);
+            var shanten = drawn ? HandAnalyzer.Shanten(rest, openMelds) : baseShanten;
             var waitList = waits.Keys.Select(t => new TileCount(Tiles.Names[t], remaining[t])).ToList();
             var improvingList = improving.Select(kv => new TileCount(Tiles.Names[kv.Key], kv.Value)).ToList();
             var riskSummary = aggregate <= 2 ? "低" : aggregate <= 7 ? "中" : "高";
@@ -70,11 +82,41 @@ public static class DiscardAdvisor
             rows.Add(new DiscardOption(d, Tiles.Names[d], shanten, waitList, improvingList, ukeire, riskSummary, perOpponent));
         }
 
-        return rows
+        // The drawn state keeps the original module's ordering exactly (golden vectors
+        // pin it row by row). The waiting state adds one tie-break: among plans that
+        // keep the same number of advancing draws, throw the tile with the fewest live
+        // neighbours first — an isolated honour can only ever pair, a simple may yet
+        // form a sequence, so the honour goes before the simple.
+        var ranked = rows
             .OrderBy(x => -x.Ukeire)
-            .ThenBy(x => x.OpponentRisk.Sum(o => LevelScore[o.Level]))
-            .ThenBy(x => x.Discard)
+            .ThenBy(x => x.OpponentRisk.Sum(o => LevelScore[o.Level]));
+
+        return (logical == 14
+                ? ranked.ThenBy(x => x.Discard)
+                : ranked.ThenBy(x => Acceptance(x.Discard, remaining)).ThenBy(x => x.Discard))
             .ToList();
+    }
+
+    /// <summary>
+    /// Unseen copies that could still combine with this tile: its own pairing copies
+    /// plus every unseen same-suit tile within two ranks (adjacent or kanchan partner).
+    /// Low acceptance means the tile has no future beyond pairing — the cheapest thing
+    /// to throw when two plans otherwise score the same.
+    /// </summary>
+    private static int Acceptance(int tile, int[] remaining)
+    {
+        var total = remaining[tile];
+        if (tile >= 27) return total;
+
+        var suit = tile / 9;
+        var rank = tile % 9;
+        for (var t = suit * 9; t < suit * 9 + 9; t++)
+        {
+            if (t == tile || remaining[t] <= 0 || Math.Abs(t % 9 - rank) > 2) continue;
+            total += remaining[t];
+        }
+
+        return total;
     }
 
     /// <summary>Ordinal danger estimate with auditable evidence, never a probability.</summary>
